@@ -1,0 +1,61 @@
+name: Extract ZIP
+
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract ZIP files from repository root
+        run: |
+          shopt -s nullglob
+          zips=(./*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "No zip file found in root. Nothing to do."
+            exit 0
+          fi
+
+          for z in "${zips[@]}"; do
+            echo "== Extracting $z =="
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            rm -rf "$tmp/__MACOSX"
+
+            # ZIP-এর ভেতরে যদি একটাই বাইরের ফোল্ডার থাকে, সেটা বাদ দিয়ে ভেতরের জিনিস রুটে আনো
+            src="$tmp"
+            count=$(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l)
+            if [ "$count" -eq 1 ]; then
+              only=$(find "$tmp" -mindepth 1 -maxdepth 1)
+              if [ -d "$only" ]; then src="$only"; fi
+            fi
+
+            # GitHub নিরাপত্তার কারণে এই অ্যাকশন workflow ফাইল বদলাতে দেয় না
+            if [ -d "$src/.github/workflows" ]; then
+              echo "WARNING: .github/workflows skipped (add those files by hand)."
+              rm -rf "$src/.github/workflows"
+            fi
+
+            cp -a "$src"/. ./
+            git rm -q -f -- "$z"
+          done
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes."
+          else
+            git commit -m "Extract uploaded ZIP"
+            git push
+          fi
