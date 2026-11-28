@@ -1,5 +1,7 @@
 #include "pdf_document.h"
 #include <cstring>
+#include <utility>
+#include <vector>
 
 // NOTE: MuPDF's fz_try/fz_catch use setjmp/longjmp. Keep objects with destructors
 // (QString, QImage, QVector...) OUT of fz_try blocks; use raw types only inside.
@@ -16,6 +18,7 @@ PdfDocument::PdfDocument()
 
 PdfDocument::~PdfDocument()
 {
+    clearStext();
     if (m_doc) fz_drop_document(m_ctx, m_doc);
     if (m_ctx) fz_drop_context(m_ctx);
 }
@@ -33,6 +36,7 @@ PdfDocument::OpenResult PdfDocument::open(const QString& path)
     }
     fz_catch(m_ctx) { doc = nullptr; }
     if (!doc) return OpenResult::Failed;
+    clearStext();
     if (m_doc) fz_drop_document(m_ctx, m_doc);
     m_doc = doc;
     m_bounds.clear();
@@ -159,4 +163,168 @@ QVector<QRectF> PdfDocument::search(int page, const QString& needle)
         res.push_back(QRectF(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0));
     }
     return res;
+}
+
+
+// ---------------------------------------------------------------- points
+
+QPointF PdfDocument::toDevicePoint(int page, const QPointF& pdf, double scale, int rotation) const
+{
+    const fz_point p = fz_transform_point(fz_make_point(float(pdf.x()), float(pdf.y())),
+                                          pageMatrix(page, scale, rotation));
+    return QPointF(p.x, p.y);
+}
+
+QPointF PdfDocument::toPdfPoint(int page, const QPointF& dev, double scale, int rotation) const
+{
+    const fz_matrix inv = fz_invert_matrix(pageMatrix(page, scale, rotation));
+    const fz_point p = fz_transform_point(fz_make_point(float(dev.x()), float(dev.y())), inv);
+    return QPointF(p.x, p.y);
+}
+
+// ---------------------------------------------------------------- text pages
+
+void PdfDocument::clearStext()
+{
+    if (!m_ctx) return;
+    for (auto it = m_stext.begin(); it != m_stext.end(); ++it)
+        if (it.value()) fz_drop_stext_page(m_ctx, it.value());
+    m_stext.clear();
+    m_stextOrder.clear();
+}
+
+fz_stext_page* PdfDocument::stext(int page)
+{
+    if (!m_doc || page < 0 || page >= m_bounds.size()) return nullptr;
+    auto it = m_stext.find(page);
+    if (it != m_stext.end()) {
+        m_stextOrder.removeOne(page);
+        m_stextOrder.prepend(page);
+        return it.value();
+    }
+    fz_page* pg = nullptr;
+    fz_stext_page* st = nullptr;
+    fz_try(m_ctx) {
+        pg = fz_load_page(m_ctx, m_doc, page);
+        st = fz_new_stext_page_from_page(m_ctx, pg, nullptr);
+    }
+    fz_always(m_ctx) { if (pg) fz_drop_page(m_ctx, pg); }
+    fz_catch(m_ctx) { st = nullptr; }
+    if (!st) return nullptr;
+    m_stext.insert(page, st);
+    m_stextOrder.prepend(page);
+    while (m_stextOrder.size() > 12) {        // keep memory small on 4 GB machines
+        const int old = m_stextOrder.takeLast();
+        fz_stext_page* o = m_stext.take(old);
+        if (o) fz_drop_stext_page(m_ctx, o);
+    }
+    return st;
+}
+
+void PdfDocument::snapSelection(int page, QPointF& a, QPointF& b, int mode)
+{
+    fz_stext_page* st = stext(page);
+    if (!st) return;
+    fz_point pa = fz_make_point(float(a.x()), float(a.y()));
+    fz_point pb = fz_make_point(float(b.x()), float(b.y()));
+    fz_try(m_ctx) { fz_snap_selection(m_ctx, st, &pa, &pb, mode); }
+    fz_catch(m_ctx) { return; }
+    a = QPointF(pa.x, pa.y);
+    b = QPointF(pb.x, pb.y);
+}
+
+QString PdfDocument::selectionText(int page, const QPointF& a, const QPointF& b)
+{
+    fz_stext_page* st = stext(page);
+    if (!st) return QString();
+    const fz_point pa = fz_make_point(float(a.x()), float(a.y()));
+    const fz_point pb = fz_make_point(float(b.x()), float(b.y()));
+    char* s = nullptr;
+    fz_try(m_ctx) { s = fz_copy_selection(m_ctx, st, pa, pb, 0); }
+    fz_catch(m_ctx) { s = nullptr; }
+    if (!s) return QString();
+    const QString r = QString::fromUtf8(s);
+    fz_free(m_ctx, s);
+    return r;
+}
+
+QVector<QPolygonF> PdfDocument::selectionQuads(int page, const QPointF& a, const QPointF& b)
+{
+    QVector<QPolygonF> out;
+    fz_stext_page* st = stext(page);
+    if (!st) return out;
+    const fz_point pa = fz_make_point(float(a.x()), float(a.y()));
+    const fz_point pb = fz_make_point(float(b.x()), float(b.y()));
+    constexpr int kMax = 2000;
+    static fz_quad quads[kMax];
+    int n = 0;
+    fz_try(m_ctx) { n = fz_highlight_selection(m_ctx, st, pa, pb, quads, kMax); }
+    fz_catch(m_ctx) { n = 0; }
+    for (int i = 0; i < n; ++i) {
+        const fz_quad& q = quads[i];
+        QPolygonF poly;
+        poly << QPointF(q.ul.x, q.ul.y) << QPointF(q.ur.x, q.ur.y)
+             << QPointF(q.lr.x, q.lr.y) << QPointF(q.ll.x, q.ll.y);
+        out.push_back(poly);
+    }
+    return out;
+}
+
+QString PdfDocument::lineTextAt(int page, const QRectF& r)
+{
+    fz_stext_page* st = stext(page);
+    if (!st) return QString();
+    fz_point a = fz_make_point(float(r.left() + 0.5), float(r.center().y()));
+    fz_point b = fz_make_point(float(r.right() - 0.5), float(r.center().y()));
+    char* s = nullptr;
+    fz_try(m_ctx) {
+        fz_snap_selection(m_ctx, st, &a, &b, FZ_SELECT_LINES);
+        s = fz_copy_selection(m_ctx, st, a, b, 0);
+    }
+    fz_catch(m_ctx) { s = nullptr; }
+    if (!s) return QString();
+    QString t = QString::fromUtf8(s).simplified();
+    fz_free(m_ctx, s);
+    if (t.size() > 110) t = t.left(110) + QStringLiteral("\u2026");
+    return t;
+}
+
+// ---------------------------------------------------------------- outline
+
+QVector<OutlineItem> PdfDocument::outline()
+{
+    QVector<OutlineItem> result;
+    if (!m_doc) return result;
+
+    struct Raw { const char* title; int page; int depth; };
+    std::vector<Raw> raw;
+    std::vector<std::pair<fz_outline*, int>> stack;
+    fz_outline* root = nullptr;
+
+    fz_try(m_ctx) {
+        root = fz_load_outline(m_ctx, m_doc);
+        if (root) stack.push_back({root, 0});
+        while (!stack.empty() && raw.size() < 5000) {
+            const std::pair<fz_outline*, int> cur = stack.back();
+            stack.pop_back();
+            fz_outline* n = cur.first;
+            int pageNo = -1;
+            if (n->uri) {
+                fz_try(m_ctx) {
+                    fz_link_dest d = fz_resolve_link_dest(m_ctx, m_doc, n->uri);
+                    pageNo = fz_page_number_from_location(m_ctx, m_doc, d.loc);
+                }
+                fz_catch(m_ctx) { pageNo = -1; }
+            }
+            raw.push_back({n->title, pageNo, cur.second});
+            if (n->next) stack.push_back({n->next, cur.second});
+            if (n->down) stack.push_back({n->down, cur.second + 1});   // popped first => pre-order
+        }
+    }
+    fz_catch(m_ctx) {}
+
+    for (const Raw& r : raw)
+        result.push_back({QString::fromUtf8(r.title ? r.title : ""), r.page, r.depth});
+    if (root) fz_drop_outline(m_ctx, root);
+    return result;
 }

@@ -34,6 +34,24 @@ int main(int argc, char** argv)
     CHECK(doc.search(0, "Nonexistent").isEmpty());
     const QImage rot = doc.render(0, 1.0, 90);
     CHECK(rot.width() == 200 && rot.height() == 300);
+
+    // text selection / copy (whole page) and line snippet for the search hit
+    const QString all = doc.selectionText(0, QPointF(-1e5, -1e5), QPointF(1e5, 1e5));
+    CHECK(all.contains("Hello World"));
+    CHECK(!doc.selectionQuads(0, QPointF(-1e5, -1e5), QPointF(1e5, 1e5)).isEmpty());
+    const QVector<QRectF> hits = doc.search(0, "World");
+    CHECK(!hits.isEmpty());
+    CHECK(doc.lineTextAt(0, hits[0]).contains("Hello World"));
+    // word snapping around a point inside "World"
+    QPointF a = hits[0].center(), b = hits[0].center();
+    doc.snapSelection(0, a, b, PdfDocument::SnapWords);
+    CHECK(doc.selectionText(0, a, b).contains("World"));
+    // coordinate round trip (rotated + scaled)
+    const QPointF dev = doc.toDevicePoint(0, QPointF(50, 60), 2.0, 90);
+    const QPointF back = doc.toPdfPoint(0, dev, 2.0, 90);
+    CHECK(qAbs(back.x() - 50) < 0.01 && qAbs(back.y() - 60) < 0.01);
+    // outline must not crash on a document without bookmarks
+    CHECK(doc.outline().isEmpty());
     std::printf("smoke test passed\n");
     return 0;
 }

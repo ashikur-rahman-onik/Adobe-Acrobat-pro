@@ -11,7 +11,7 @@ if(MSVC)
   add_compile_options(/utf-8 /Zc:__cplusplus /W3)
 endif()
 
-find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets PrintSupport)
+find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets PrintSupport Network)
 
 set(MUPDF_ROOT   "" CACHE PATH "MuPDF source root (contains include/mupdf)")
 set(MUPDF_LIBDIR "" CACHE PATH "Directory with libmupdf.lib and libthirdparty.lib")
@@ -27,8 +27,11 @@ target_link_libraries(pdfcore PUBLIC Qt5::Gui
 
 add_executable(AcrobatXPDFStudio WIN32
   src/main.cpp src/main_window.cpp src/main_window.h
-  src/page_view.cpp src/page_view.h resources/app.rc)
-target_link_libraries(AcrobatXPDFStudio PRIVATE pdfcore Qt5::Widgets Qt5::PrintSupport)
+  src/page_view.cpp src/page_view.h
+  src/document_tab.cpp src/document_tab.h
+  src/thumbnail_list.cpp src/thumbnail_list.h
+  resources/app.rc)
+target_link_libraries(AcrobatXPDFStudio PRIVATE pdfcore Qt5::Widgets Qt5::PrintSupport Qt5::Network)
 
 enable_testing()
 add_executable(smoke_test tests/smoke_test.cpp)

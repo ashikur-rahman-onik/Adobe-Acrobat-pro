@@ -1,9 +1,11 @@
 #include "main_window.h"
+#include "document_tab.h"
 #include "page_view.h"
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFile>
@@ -17,7 +19,9 @@
 #include <QPainter>
 #include <QPrintDialog>
 #include <QPrinter>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
 #include <QStyleFactory>
@@ -38,13 +42,20 @@ MainWindow::MainWindow() : m_settings(makeSettings())
 {
     setWindowTitle("AcrobatX PDF Studio");
     setAcceptDrops(true);
-    m_tabs = new QTabWidget(this);
+
+    m_tabs = new QTabWidget;
     m_tabs->setTabsClosable(true);
     m_tabs->setMovable(true);
     m_tabs->setDocumentMode(true);
-    setCentralWidget(m_tabs);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::updateStatus);
+
+    m_welcome = new QLabel(tr("<h2>AcrobatX PDF Studio</h2><p>Open a PDF with <b>Ctrl+O</b> or drop files here.</p>"));
+    m_welcome->setAlignment(Qt::AlignCenter);
+    m_stack = new QStackedWidget;
+    m_stack->addWidget(m_welcome);
+    m_stack->addWidget(m_tabs);
+    setCentralWidget(m_stack);
 
     m_pageLabel = new QLabel(tr("No document"));
     m_zoomLabel = new QLabel("100%");
@@ -61,7 +72,8 @@ MainWindow::MainWindow() : m_settings(makeSettings())
     updateStatus();
 }
 
-PageView* MainWindow::current() const { return qobject_cast<PageView*>(m_tabs->currentWidget()); }
+DocumentTab* MainWindow::current() const { return qobject_cast<DocumentTab*>(m_tabs->currentWidget()); }
+PageView* MainWindow::view() const { auto* t = current(); return t ? t->view() : nullptr; }
 
 void MainWindow::buildMenus()
 {
@@ -76,20 +88,34 @@ void MainWindow::buildMenus()
     rebuildRecentMenu();
 
     auto* edit = menuBar()->addMenu(tr("&Edit"));
-    edit->addAction(tr("&Find"), this, [this] { m_search->setFocus(); m_search->selectAll(); }, QKeySequence::Find);
-    edit->addAction(tr("Find &Next"), this, [this] { if (auto* v = current()) v->find(m_search->text(), true); }, QKeySequence::FindNext);
-    edit->addAction(tr("Find &Previous"), this, [this] { if (auto* v = current()) v->find(m_search->text(), false); }, QKeySequence::FindPrevious);
+    edit->addAction(tr("&Copy"), this, [this] { if (auto* v = view()) v->copySelection(); }, QKeySequence::Copy);
+    edit->addAction(tr("Select &All"), this, [this] { if (auto* v = view()) v->selectAll(); }, QKeySequence::SelectAll);
+    edit->addAction(tr("&Deselect"), this, [this] { if (auto* v = view()) v->deselect(); }, QKeySequence("Ctrl+Shift+A"));
+    edit->addSeparator();
+    edit->addAction(tr("&Find..."), this, [this] { if (auto* t = current()) t->showFindBar(); }, QKeySequence::Find);
+    edit->addAction(tr("Find &Next"), this, [this] { if (auto* t = current()) t->findNext(); }, QKeySequence::FindNext);
+    edit->addAction(tr("Find &Previous"), this, [this] { if (auto* t = current()) t->findPrev(); }, QKeySequence::FindPrevious);
 
-    auto* view = menuBar()->addMenu(tr("&View"));
-    view->addAction(tr("Zoom &In"), this, [this] { if (auto* v = current()) v->zoomIn(); }, QKeySequence("Ctrl+="));
-    view->addAction(tr("Zoom &Out"), this, [this] { if (auto* v = current()) v->zoomOut(); }, QKeySequence("Ctrl+-"));
-    view->addAction(tr("Fit &Width"), this, [this] { if (auto* v = current()) v->fitWidth(); }, QKeySequence("Ctrl+1"));
-    view->addAction(tr("Fit &Page"), this, [this] { if (auto* v = current()) v->fitPage(); }, QKeySequence("Ctrl+0"));
-    view->addAction(tr("Rotate &Clockwise"), this, [this] { if (auto* v = current()) v->rotateBy(90); }, QKeySequence("Ctrl+Shift+="));
-    view->addAction(tr("Rotate Counter&clockwise"), this, [this] { if (auto* v = current()) v->rotateBy(-90); }, QKeySequence("Ctrl+Shift+-"));
-    view->addAction(tr("&Full Screen"), this, &MainWindow::toggleFullscreen, QKeySequence(Qt::Key_F11));
-    view->addSeparator();
-    auto* themeMenu = view->addMenu(tr("&Theme"));
+    auto* viewMenu = menuBar()->addMenu(tr("&View"));
+    viewMenu->addAction(tr("Zoom &In"), this, [this] { if (auto* v = view()) v->zoomIn(); }, QKeySequence("Ctrl+="));
+    viewMenu->addAction(tr("Zoom &Out"), this, [this] { if (auto* v = view()) v->zoomOut(); }, QKeySequence("Ctrl+-"));
+    viewMenu->addAction(tr("Fit &Width"), this, [this] { if (auto* v = view()) v->fitWidth(); }, QKeySequence("Ctrl+1"));
+    viewMenu->addAction(tr("Fit &Page"), this, [this] { if (auto* v = view()) v->fitPage(); }, QKeySequence("Ctrl+0"));
+    viewMenu->addAction(tr("Rotate &Clockwise"), this, [this] { if (auto* v = view()) v->rotateBy(90); }, QKeySequence("Ctrl+Shift+="));
+    viewMenu->addAction(tr("Rotate Counter&clockwise"), this, [this] { if (auto* v = view()) v->rotateBy(-90); }, QKeySequence("Ctrl+Shift+-"));
+    viewMenu->addSeparator();
+    m_actSide = viewMenu->addAction(tr("Show &Side Panel"));
+    m_actSide->setCheckable(true);
+    m_actSide->setChecked(true);
+    m_actSide->setShortcut(QKeySequence(Qt::Key_F4));
+    connect(m_actSide, &QAction::toggled, this, [this](bool on) {
+        m_settings->setValue("sidePanel", on);
+        for (int i = 0; i < m_tabs->count(); ++i)
+            if (auto* t = qobject_cast<DocumentTab*>(m_tabs->widget(i))) t->setSidePanelVisible(on);
+    });
+    viewMenu->addAction(tr("&Full Screen"), this, &MainWindow::toggleFullscreen, QKeySequence(Qt::Key_F11));
+    viewMenu->addSeparator();
+    auto* themeMenu = viewMenu->addMenu(tr("&Theme"));
     auto* group = new QActionGroup(this);
     for (const char* name : {"light", "dark"}) {
         QAction* a = themeMenu->addAction(tr(name));
@@ -111,56 +137,94 @@ void MainWindow::buildToolbar()
     tb->addAction(tr("Open"), this, &MainWindow::openDialog);
     tb->addAction(tr("Print"), this, &MainWindow::printDoc);
     tb->addSeparator();
-    tb->addAction(tr("\u25C0 Prev"), this, [this] { if (auto* v = current()) v->prevPage(); });
+    tb->addAction(m_actSide);
+    m_actSide->setText(tr("Pages"));
+    tb->addSeparator();
+
+    tb->addAction(tr("\u25C0 Prev"), this, [this] { if (auto* v = view()) v->prevPage(); });
     m_pageSpin = new QSpinBox;
     m_pageSpin->setRange(1, 1);
     m_pageSpin->setKeyboardTracking(false);
     tb->addWidget(m_pageSpin);
+    m_pageCount = new QLabel(" / 0 ");
+    tb->addWidget(m_pageCount);
     connect(m_pageSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int p) {
-        if (auto* v = current()) if (v->currentPage() != p - 1) v->goToPage(p - 1);
+        if (auto* v = view()) if (v->currentPage() != p - 1) v->goToPage(p - 1);
     });
-    tb->addAction(tr("Next \u25B6"), this, [this] { if (auto* v = current()) v->nextPage(); });
+    tb->addAction(tr("Next \u25B6"), this, [this] { if (auto* v = view()) v->nextPage(); });
     tb->addSeparator();
-    tb->addAction(tr("\u2212"), this, [this] { if (auto* v = current()) v->zoomOut(); });
-    tb->addAction(tr("+"), this, [this] { if (auto* v = current()) v->zoomIn(); });
-    tb->addAction(tr("Fit Width"), this, [this] { if (auto* v = current()) v->fitWidth(); });
-    tb->addAction(tr("Fit Page"), this, [this] { if (auto* v = current()) v->fitPage(); });
-    tb->addAction(tr("Rotate"), this, [this] { if (auto* v = current()) v->rotateBy(90); });
+
+    tb->addAction(tr("\u2212"), this, [this] { if (auto* v = view()) v->zoomOut(); });
+    m_zoomCombo = new QComboBox;
+    m_zoomCombo->setEditable(true);
+    m_zoomCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_zoomCombo->setFixedWidth(88);
+    for (int z : {25, 50, 75, 100, 125, 150, 200, 300, 400, 800, 1600, 3200, 6400})
+        m_zoomCombo->addItem(QString("%1%").arg(z));
+    tb->addWidget(m_zoomCombo);
+    tb->addAction(tr("+"), this, [this] { if (auto* v = view()) v->zoomIn(); });
+    connect(m_zoomCombo, QOverload<int>::of(&QComboBox::activated), this, [this] { applyZoomText(); });
+    connect(m_zoomCombo->lineEdit(), &QLineEdit::returnPressed, this, [this] { applyZoomText(); });
+    tb->addAction(tr("Fit Width"), this, [this] { if (auto* v = view()) v->fitWidth(); });
+    tb->addAction(tr("Fit Page"), this, [this] { if (auto* v = view()) v->fitPage(); });
+    tb->addAction(tr("Rotate"), this, [this] { if (auto* v = view()) v->rotateBy(90); });
     tb->addSeparator();
-    m_search = new QLineEdit;
-    m_search->setPlaceholderText(tr("Search in document..."));
-    m_search->setMaximumWidth(260);
-    m_search->setClearButtonEnabled(true);
-    tb->addWidget(m_search);
-    connect(m_search, &QLineEdit::returnPressed, this, [this] {
-        if (auto* v = current()) {
-            if (!v->find(m_search->text(), true))
-                statusBar()->showMessage(tr("No matches found"), 3000);
-        }
-    });
+
+    auto* tools = new QActionGroup(this);
+    m_actSelect = tb->addAction(tr("Select"));
+    m_actHand = tb->addAction(tr("Hand"));
+    for (QAction* a : {m_actSelect, m_actHand}) { a->setCheckable(true); tools->addAction(a); }
+    m_actSelect->setChecked(true);
+    m_actSelect->setToolTip(tr("Select tool: drag to select text, double-click a word, triple-click a line"));
+    m_actHand->setToolTip(tr("Hand tool: drag to scroll"));
+    connect(m_actSelect, &QAction::triggered, this, [this] { if (auto* v = view()) v->setTool(PageView::Tool::Select); });
+    connect(m_actHand, &QAction::triggered, this, [this] { if (auto* v = view()) v->setTool(PageView::Tool::Hand); });
+    tb->addSeparator();
+    tb->addAction(tr("Find"), this, [this] { if (auto* t = current()) t->showFindBar(); });
+}
+
+void MainWindow::applyZoomText()
+{
+    auto* v = view();
+    if (!v) return;
+    QString t = m_zoomCombo->currentText();
+    t.remove('%');
+    bool ok = false;
+    const double z = t.trimmed().toDouble(&ok);
+    if (ok && z > 0) v->setZoom(z / 100.0);
+    else updateStatus();
 }
 
 void MainWindow::openFiles(const QStringList& paths)
 {
     for (const QString& path : paths) {
-        // already open? just switch to it
         bool found = false;
         for (int i = 0; i < m_tabs->count(); ++i) {
-            auto* v = qobject_cast<PageView*>(m_tabs->widget(i));
-            if (v && QFileInfo(v->filePath()) == QFileInfo(path)) { m_tabs->setCurrentIndex(i); found = true; break; }
+            auto* t = qobject_cast<DocumentTab*>(m_tabs->widget(i));
+            if (t && QFileInfo(t->filePath()) == QFileInfo(path)) { m_tabs->setCurrentIndex(i); found = true; break; }
         }
         if (found) continue;
 
-        auto* view = new PageView;
-        view->setCacheBudgetMB(m_settings->value("cacheMB", 160).toInt());
-        if (!view->openFile(path)) { delete view; continue; }
-        connect(view, &PageView::pageChanged, this, &MainWindow::updateStatus);
-        connect(view, &PageView::zoomChanged, this, &MainWindow::updateStatus);
-        const int idx = m_tabs->addTab(view, QFileInfo(path).fileName());
+        auto* tab = new DocumentTab;
+        tab->view()->setCacheBudgetMB(m_settings->value("cacheMB", 160).toInt());
+        if (!tab->openFile(path)) { delete tab; continue; }
+        tab->setSidePanelVisible(m_actSide->isChecked());
+        connect(tab, &DocumentTab::statusChanged, this, &MainWindow::updateStatus);
+        const int idx = m_tabs->addTab(tab, QFileInfo(path).fileName());
         m_tabs->setTabToolTip(idx, path);
         m_tabs->setCurrentIndex(idx);
+        m_stack->setCurrentWidget(m_tabs);
         addRecent(path);
     }
+    updateStatus();
+}
+
+void MainWindow::bringToFront()
+{
+    if (isMinimized()) setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
+    show();
+    raise();
+    activateWindow();
 }
 
 void MainWindow::openDialog()
@@ -173,19 +237,20 @@ void MainWindow::openDialog()
 
 void MainWindow::saveCopy()
 {
-    auto* v = current();
-    if (!v) return;
+    auto* t = current();
+    if (!t) return;
     const QString dst = QFileDialog::getSaveFileName(this, tr("Save a Copy"),
-                          QFileInfo(v->filePath()).fileName(), tr("PDF files (*.pdf)"));
+                          QFileInfo(t->filePath()).fileName(), tr("PDF files (*.pdf)"));
     if (dst.isEmpty()) return;
+    if (QFileInfo(dst) == QFileInfo(t->filePath())) return;
     if (QFile::exists(dst)) QFile::remove(dst);
-    if (!QFile::copy(v->filePath(), dst))
+    if (!QFile::copy(t->filePath(), dst))
         QMessageBox::warning(this, tr("Save failed"), tr("Could not write:\n%1").arg(dst));
 }
 
 void MainWindow::printDoc()
 {
-    auto* v = current();
+    auto* v = view();
     if (!v) return;
     QPrinter printer(QPrinter::HighResolution);
     QPrintDialog dlg(&printer, this);
@@ -213,22 +278,34 @@ void MainWindow::closeTab(int index)
     if (index < 0) return;
     QWidget* w = m_tabs->widget(index);
     m_tabs->removeTab(index);
-    delete w;   // frees the MuPDF document and the page cache
+    delete w;   // frees the MuPDF document, page cache and thumbnails
+    if (m_tabs->count() == 0) m_stack->setCurrentWidget(m_welcome);
     updateStatus();
 }
 
 void MainWindow::updateStatus()
 {
-    auto* v = current();
-    const bool has = v != nullptr;
-    if (!has) { m_pageLabel->setText(tr("No document")); setWindowTitle("AcrobatX PDF Studio"); return; }
+    auto* v = view();
+    if (!v) {
+        m_pageLabel->setText(tr("No document"));
+        setWindowTitle("AcrobatX PDF Studio");
+        return;
+    }
     const int p = v->currentPage() + 1, n = v->pageCount();
     m_pageLabel->setText(tr("Page %1 / %2").arg(p).arg(n));
-    m_zoomLabel->setText(QString("%1%").arg(qRound(v->zoom() * 100)));
-    m_pageSpin->blockSignals(true);
-    m_pageSpin->setRange(1, n);
-    m_pageSpin->setValue(p);
-    m_pageSpin->blockSignals(false);
+    const QString zt = QString("%1%").arg(qRound(v->zoom() * 100));
+    m_zoomLabel->setText(zt);
+    {
+        QSignalBlocker b1(m_pageSpin);
+        m_pageSpin->setRange(1, n);
+        m_pageSpin->setValue(p);
+    }
+    m_pageCount->setText(QString(" / %1 ").arg(n));
+    {
+        QSignalBlocker b2(m_zoomCombo);
+        if (!m_zoomCombo->lineEdit()->hasFocus()) m_zoomCombo->setEditText(zt);
+    }
+    (v->tool() == PageView::Tool::Hand ? m_actHand : m_actSelect)->setChecked(true);
     setWindowTitle(QFileInfo(v->filePath()).fileName() + " - AcrobatX PDF Studio");
 }
 

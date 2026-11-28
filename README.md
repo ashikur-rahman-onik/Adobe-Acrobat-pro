@@ -22,7 +22,12 @@ Windows 7 compatibility is **unverified** (see `docs/WIN7_TEST_CHECKLIST.md`).
 | Full screen | written, untested |
 | Smoke test (open, render, rotate, search) | written, runs in CI |
 | Installer (Inno Setup) with optional PDF registration, portable ZIP | written, untested |
-| **Not implemented yet** | single-page & two-page modes, presentation mode, text selection/copy, thumbnails, bookmarks/outline, attachments, merge/split/extract/reorder/delete pages, image export, image→PDF, annotations, settings window, toolbar customization, languages, print preview, right-side tool panel, custom title bar, x86 build |
+| Single window: opening another PDF (double-click) adds a tab to the running window | written, untested |
+| Text selection (drag, double-click word, triple-click line, auto-scroll), Copy, Select All, context menu, Hand tool | written, untested |
+| Find bar (Ctrl+F, Enter / Shift+Enter, live count, background search, highlighted hits) + results list | written, untested |
+| Side panel: page thumbnails (lazy), bookmarks, search results (F4 to toggle) | written, untested |
+| Zoom box (type any %), page box with "/ N" | written, untested |
+| **Not implemented yet** | single-page & two-page modes, presentation mode, hyperlinks, attachments, merge/split/extract/reorder/delete pages, image export, image→PDF, annotations, settings window, toolbar customization, languages, print preview, right-side tool panel, custom title bar, x86 build. Search is case-insensitive only (MuPDF limitation). |
 
 ## Build (no local tools needed)
 
