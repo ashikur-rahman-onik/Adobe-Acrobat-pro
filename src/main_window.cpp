@@ -19,6 +19,7 @@
 #include <QPrinter>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStyle>
 #include <QStyleFactory>
 #include <QTabWidget>
 #include <QToolBar>
