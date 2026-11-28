@@ -1,0 +1,111 @@
+name: Windows Build
+
+on:
+  workflow_dispatch:      # Actions -> Windows Build -> Run workflow
+
+env:
+  MUPDF_TAG: "1.24.10"
+  QT_VERSION: "5.15.2"
+  APP_VERSION: "0.1.0"
+
+jobs:
+  build-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      # Qt 5.15.2 MSVC 2019 (v142) দিয়ে তৈরি। v142 runtime Windows 7 SP1-এ চলে।
+      - name: Install MSVC v142 toolset
+        shell: pwsh
+        run: |
+          $inst = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$inst\vswhere.exe" -latest -property installationPath
+          $p = Start-Process -FilePath "$inst\setup.exe" -Wait -PassThru -ArgumentList `
+            "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.14.29.16.11.x86.x64 --quiet --norestart --noUpdateInstaller"
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "VS installer exit code $($p.ExitCode)" }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.29"
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Build MuPDF ${{ env.MUPDF_TAG }}
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch $env:MUPDF_TAG --recurse-submodules --shallow-submodules https://github.com/ArtifexSoftware/mupdf.git mupdf
+          # Qt /MD ব্যবহার করে, তাই MuPDF-কেও একই runtime-এ আনা হচ্ছে
+          Get-ChildItem mupdf\platform\win32 -Filter *.vcxproj | ForEach-Object {
+            (Get-Content $_.FullName) -replace '<RuntimeLibrary>MultiThreaded</RuntimeLibrary>','<RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>' | Set-Content $_.FullName
+          }
+          msbuild mupdf\platform\win32\mupdf.sln /t:libmupdf /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v142 /m /v:m
+          Get-ChildItem mupdf\platform\win32 -Recurse -Filter *.lib | Select-Object -ExpandProperty FullName
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" `
+            -DMUPDF_ROOT="${{ github.workspace }}/mupdf" `
+            -DMUPDF_LIBDIR="${{ github.workspace }}/mupdf/platform/win32/x64/Release"
+          cmake --build build
+
+      - name: Automated smoke test
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:QT_ROOT_DIR\bin;$env:PATH"
+          .\build\smoke_test.exe
+
+      - name: Assemble dist folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item build\AcrobatXPDFStudio.exe dist\
+          windeployqt --release --no-translations --no-opengl-sw --no-angle --no-system-d3d-compiler dist\AcrobatXPDFStudio.exe
+          # App-local C++ runtime (v142) + Universal CRT
+          $vsroot = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vsroot\VC\Redist\MSVC" -Recurse -Directory -Filter "Microsoft.VC142.CRT" |
+                 Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $crt) { throw "VC142 CRT redistributable folder not found" }
+          Copy-Item "$($crt.FullName)\*.dll" dist\
+          $ucrt = "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\ucrt\DLLs\x64"
+          if (-not (Test-Path $ucrt)) { throw "UCRT redist folder not found" }
+          Copy-Item "$ucrt\*.dll" dist\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist\
+
+      # শুধু সতর্কবার্তা, Windows 7 সামঞ্জস্যের প্রমাণ নয়
+      - name: Scan for Windows 8+ only imports (warning only)
+        shell: pwsh
+        run: |
+          $bad = 'GetSystemTimePreciseAsFileTime','SetThreadDescription','PathCchCanonicalize','GetCurrentPackageFullName','MFStartup'
+          Get-ChildItem dist -Recurse -Include *.exe,*.dll | ForEach-Object {
+            $out = & dumpbin /imports $_.FullName 2>$null | Out-String
+            foreach ($b in $bad) { if ($out -match $b) { Write-Warning "$($_.Name) imports $b (not on Windows 7)" } }
+          }
+
+      - name: Portable ZIP
+        shell: pwsh
+        run: |
+          Copy-Item dist portable -Recurse
+          New-Item portable\portable.flag -ItemType File | Out-Null
+          Compress-Archive -Path portable\* -DestinationPath AcrobatX-PDF-Studio-Portable-x64.zip
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyVersion=$env:APP_VERSION" installer\setup.iss
+          Get-ChildItem installer\Output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AcrobatX-PDF-Studio-x64
+          path: |
+            AcrobatX-PDF-Studio-Portable-x64.zip
+            installer/Output/AcrobatX-PDF-Studio-Setup.exe
