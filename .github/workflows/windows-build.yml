@@ -1,7 +1,7 @@
 name: Windows Build
 
 on:
-  workflow_dispatch:      # Actions -> Windows Build -> Run workflow
+  workflow_dispatch:      # run manually: Actions -> Windows Build -> Run workflow
 
 env:
   MUPDF_TAG: "1.24.10"
@@ -14,7 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Qt 5.15.2 MSVC 2019 (v142) দিয়ে তৈরি। v142 runtime Windows 7 SP1-এ চলে।
+      # Qt 5.15.2 binaries are built with MSVC 2019 (v142). We use the v142 toolset so the
+      # runtime DLLs we ship are the 2019 generation, which still supports Windows 7 SP1.
       - name: Install MSVC v142 toolset
         shell: pwsh
         run: |
@@ -41,7 +42,7 @@ jobs:
         shell: pwsh
         run: |
           git clone --depth 1 --branch $env:MUPDF_TAG --recurse-submodules --shallow-submodules https://github.com/ArtifexSoftware/mupdf.git mupdf
-          # Qt /MD ব্যবহার করে, তাই MuPDF-কেও একই runtime-এ আনা হচ্ছে
+          # Qt uses the DLL runtime (/MD); make MuPDF match to avoid CRT mismatch.
           Get-ChildItem mupdf\platform\win32 -Filter *.vcxproj | ForEach-Object {
             (Get-Content $_.FullName) -replace '<RuntimeLibrary>MultiThreaded</RuntimeLibrary>','<RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>' | Set-Content $_.FullName
           }
@@ -69,18 +70,25 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item build\AcrobatXPDFStudio.exe dist\
           windeployqt --release --no-translations --no-opengl-sw --no-angle --no-system-d3d-compiler dist\AcrobatXPDFStudio.exe
-          # App-local C++ runtime (v142) + Universal CRT
+          # App-local C++ runtime (v142) only. The Windows 10 SDK "ucrt" DLLs are NOT bundled:
+          # that ucrtbase.dll needs api-ms-win-core-libraryloader-l1-2-0.dll (missing on Windows 7).
+          # Windows 7 must use its own UCRT (Windows Update / KB2999226).
           $vsroot = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vsroot\VC\Redist\MSVC" -Recurse -Directory -Filter "Microsoft.VC142.CRT" |
                  Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
           if (-not $crt) { throw "VC142 CRT redistributable folder not found" }
           Copy-Item "$($crt.FullName)\*.dll" dist\
-          $ucrt = "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\ucrt\DLLs\x64"
-          if (-not (Test-Path $ucrt)) { throw "UCRT redist folder not found" }
-          Copy-Item "$ucrt\*.dll" dist\
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist\
 
-      # শুধু সতর্কবার্তা, Windows 7 সামঞ্জস্যের প্রমাণ নয়
+      - name: Report API-set dependencies of every file in dist
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Recurse -Include *.exe,*.dll | ForEach-Object {
+            $name = $_.Name
+            & dumpbin /dependents $_.FullName 2>$null | Select-String 'api-ms-win-core' | ForEach-Object { Write-Host "$name -> $($_.Line.Trim())" }
+          }
+
+      # Heuristic only: lists imports that do not exist on Windows 7. NOT a compatibility proof.
       - name: Scan for Windows 8+ only imports (warning only)
         shell: pwsh
         run: |
