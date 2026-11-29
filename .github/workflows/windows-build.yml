@@ -80,13 +80,23 @@ jobs:
           Copy-Item "$($crt.FullName)\*.dll" dist\
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist\
 
-      - name: Report API-set dependencies of every file in dist
+      - name: Dependency report (Windows 7 check)
         shell: pwsh
         run: |
+          $lines = @()
           Get-ChildItem dist -Recurse -Include *.exe,*.dll | ForEach-Object {
             $name = $_.Name
-            & dumpbin /dependents $_.FullName 2>$null | Select-String 'api-ms-win-core' | ForEach-Object { Write-Host "$name -> $($_.Line.Trim())" }
+            & dumpbin /dependents $_.FullName 2>$null | Select-String '^\s{4}\S+\.dll\s*$' | ForEach-Object {
+              $lines += "$name -> $($_.Line.Trim())"
+            }
           }
+          $lines | Sort-Object | Set-Content deps-report.txt
+          Write-Host "---- api-ms-win-core imports ----"
+          $lines | Where-Object { $_ -match 'api-ms-win-core' } | Sort-Object | ForEach-Object { Write-Host $_ }
+          $bad = $lines | Where-Object { $_ -match 'api-ms-win-core-[a-z-]*-(l1-[2-9]|l2)-' }
+          foreach ($b in $bad) { Write-Warning "NOT ON WINDOWS 7: $b" }
+          $leftover = Get-ChildItem dist -Recurse -Include 'api-ms-win-*.dll','ucrtbase.dll'
+          if ($leftover) { Write-Warning "UCRT files still in dist: $($leftover.Name -join ', ')" }
 
       # Heuristic only: lists imports that do not exist on Windows 7. NOT a compatibility proof.
       - name: Scan for Windows 8+ only imports (warning only)
@@ -117,3 +127,4 @@ jobs:
           path: |
             AcrobatX-PDF-Studio-Portable-x64.zip
             installer/Output/AcrobatX-PDF-Studio-Setup.exe
+            deps-report.txt
